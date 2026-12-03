@@ -32,7 +32,7 @@ TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 RISK_FREE_RATE = 0.025
 
 # ==============================================================================
-# CONFIGURAZIONE PORTAFOGLIO REALE (5 TITOLI XETRA + 9 OPZIONI EUREX)
+# CONFIGURAZIONE PORTAFOGLIO REALE (AGGIORNATA AL 04/12/2026)
 # ==============================================================================
 WATCHLIST = {
     "BMW": {
@@ -42,10 +42,10 @@ WATCHLIST = {
         "url": "https://www.eurex.com/ex-en/markets/equ/equ-opt/options/BMW-950222",
         "shares": 100,
         "pmc": 74.00,
+        "realized_prem": 480.25,
         "fair_value": 67.00,
         "open_options": [
-            {"type": "P", "side": "SHORT", "strike": 57.00, "exp": "20/11/2026", "entry": 1.45},
-            {"type": "C", "side": "LONG",  "strike": 74.00, "exp": "20/11/2026", "entry": 0.05},
+            {"type": "P", "side": "SHORT", "strike": 56.00, "exp": "18/12/2026", "entry": 1.55},
             {"type": "C", "side": "LONG",  "strike": 100.00, "exp": "17/12/2027", "entry": 0.55},
         ]
     },
@@ -56,10 +56,10 @@ WATCHLIST = {
         "url": "https://www.eurex.com/ex-en/markets/equ/equ-opt/options/RWE-948150",
         "shares": 100,
         "pmc": 60.00,
-        "fair_value": 60.00,
+        "realized_prem": 1106.00,  # 1.010 € + 96 € (chiusura P56 18DEC26 @ 0.39€)
+        "fair_value": 65.00,
         "open_options": [
-            {"type": "C", "side": "SHORT", "strike": 60.00, "exp": "20/11/2026", "entry": 1.62},
-            {"type": "P", "side": "SHORT", "strike": 55.00, "exp": "20/11/2026", "entry": 1.02},
+            {"type": "C", "side": "SHORT", "strike": 60.00, "exp": "18/12/2026", "entry": 0.55},
         ]
     },
     "DTE": {
@@ -69,11 +69,9 @@ WATCHLIST = {
         "url": "https://www.eurex.com/ex-en/markets/equ/equ-opt/options/Deutsche-Telekom-947538",
         "shares": 100,
         "pmc": 29.00,
-        "fair_value": 31.00,
-        "open_options": [
-            {"type": "C", "side": "SHORT", "strike": 29.00, "exp": "20/11/2026", "entry": 0.04},
-            {"type": "C", "side": "LONG",  "strike": 29.50, "exp": "20/11/2026", "entry": 0.06},
-        ]
+        "realized_prem": 0.00,
+        "fair_value": 38.00,
+        "open_options": []
     },
     "DAI": {
         "name": "Mercedes-Benz Group AG",
@@ -82,11 +80,9 @@ WATCHLIST = {
         "url": "https://www.eurex.com/ex-en/markets/equ/equ-opt/options/Mercedes-Benz-Group-2884628",
         "shares": 100,
         "pmc": 46.00,
+        "realized_prem": 0.00,
         "fair_value": 52.00,
-        "open_options": [
-            {"type": "C", "side": "SHORT", "strike": 46.00, "exp": "20/11/2026", "entry": 0.05},
-            {"type": "C", "side": "LONG",  "strike": 46.50, "exp": "20/11/2026", "entry": 0.06},
-        ]
+        "open_options": []
     },
     "DWS": {
         "name": "DWS Group GmbH",
@@ -95,6 +91,7 @@ WATCHLIST = {
         "url": "https://www.eurex.com/ex-en/markets/equ/equ-opt/options/DWS-Group-947324",
         "shares": 100,
         "pmc": 74.00,
+        "realized_prem": 0.00,
         "fair_value": 70.00,
         "open_options": []
     },
@@ -174,6 +171,26 @@ def get_live_price(bid: float, ask: float, last: float, settle: float) -> float:
     return settle or last or bid or 0.0
 
 
+def select_target_expirations(exp_dates: list) -> list:
+    """
+    Regola 2+1: seleziona le prime 2 scadenze operative + la prima scadenza trimestrale
+    (Marzo, Giugno, Settembre, Dicembre) successiva per leggere i muri OI reali.
+    """
+    selected = []
+    for d in exp_dates[:2]:
+        if d not in selected:
+            selected.append(d)
+    for d in exp_dates[2:]:
+        try:
+            dt = datetime.strptime(d, "%d/%m/%Y")
+            if dt.month in (3, 6, 9, 12):
+                selected.append(d)
+                break
+        except Exception:
+            continue
+    return selected
+
+
 def load_previous_oi_map(csv_path: str) -> dict:
     """Legge l'Open Interest salvato nella scansione precedente per calcolare Delta OI."""
     prev_map = {}
@@ -190,7 +207,7 @@ def load_previous_oi_map(csv_path: str) -> dict:
 
 
 def fetch_yf_technicals(yf_symbol: str) -> dict:
-    info = {"spot": 0.0, "rsi": 50.0, "hv20": 0.0, "sma50": 0.0}
+    info = {"spot": 0.0, "rsi": 50.0, "hv20": 0.0, "sma50": 0.0, "atr14": 0.0}
     if not HAS_YF or not yf_symbol:
         return info
     try:
@@ -211,6 +228,16 @@ def fetch_yf_technicals(yf_symbol: str) -> dict:
 
         log_ret = np.log(closes / closes.shift(1)).dropna()
         info["hv20"] = float(log_ret.tail(20).std() * math.sqrt(252) * 100.0)
+
+        # ATR(14) per verificare sul campo il regime Gamma (candele strette vs espansione)
+        tr = pd.concat([
+            df["High"] - df["Low"],
+            (df["High"] - df["Close"].shift(1)).abs(),
+            (df["Low"] - df["Close"].shift(1)).abs()
+        ], axis=1).max(axis=1)
+        atr_val = tr.rolling(14).mean().iloc[-1]
+        if not np.isnan(atr_val):
+            info["atr14"] = float(atr_val)
     except Exception:
         pass
     return info
@@ -230,6 +257,13 @@ def bs_call_price(S: float, K: float, T: float, r: float, sigma: float) -> float
     d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
     d2 = d1 - sigma * math.sqrt(T)
     return S * norm.cdf(d1) - K * math.exp(-r * T) * norm.cdf(d2)
+
+
+def bs_gamma(S: float, K: float, T: float, r: float, sigma: float) -> float:
+    if S <= 0 or K <= 0 or T <= 0 or sigma <= 0:
+        return 0.0
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    return float(norm.pdf(d1) / (S * sigma * math.sqrt(T)))
 
 
 def compute_put_greeks(S: float, K: float, T: float, r: float, price: float):
@@ -262,6 +296,83 @@ def compute_call_greeks(S: float, K: float, T: float, r: float, price: float):
     d2_be = (math.log(S / be) + (r - 0.5 * iv ** 2) * T) / (iv * math.sqrt(T))
     prob_profit = (1.0 - norm.cdf(d2_be)) * 100.0
     return iv * 100.0, delta, prob_profit
+
+
+def compute_gex_and_bands(valid_chain: list, spot: float, dte: int, r: float, iv_atm_pct: float) -> dict:
+    """
+    Calcola:
+      - Bande 1-SD e 2-SD (Expected Move)
+      - Net Dealer GEX attuale (M€ per movimento dell'1% del sottostante)
+      - Zero-Gamma Flip Level (soglia tra Gamma Positivo e Gamma Negativo)
+      - Forza Magnetica massima (OI * Gamma * 100 azioni/€)
+    Convenzione standard GEX: Dealer +Call OI (Long Gamma), -Put OI (Short Gamma).
+    """
+    T = max(1, dte) / 365.0
+    sigma_atm = max(0.05, iv_atm_pct / 100.0)
+    em_1sd = spot * sigma_atm * math.sqrt(T)
+    em_2sd = 2.0 * em_1sd
+
+    chain_iv = []
+    for row in valid_chain:
+        k = row["strike"]
+        if not (spot * 0.65 <= k <= spot * 1.35):
+            continue
+        p_px = get_live_price(row["p_bid"], row["p_ask"], row["p_last"], row["p_settle"])
+        c_px = get_live_price(row["c_bid"], row["c_ask"], row["c_last"], row["c_settle"])
+        iv_p, _, _ = compute_put_greeks(spot, k, T, r, p_px)
+        iv_c, _, _ = compute_call_greeks(spot, k, T, r, c_px)
+        sigma_k = (iv_p / 100.0) if iv_p > 5.0 else ((iv_c / 100.0) if iv_c > 5.0 else sigma_atm)
+        chain_iv.append((k, row["c_oi"], row["p_oi"], sigma_k))
+
+    def net_gex_at(S_val: float) -> float:
+        tot = 0.0
+        for k, c_oi, p_oi, sig in chain_iv:
+            g = bs_gamma(S_val, k, T, r, sig)
+            tot += (c_oi - p_oi) * g * 100.0 * (S_val ** 2) * 0.01
+        return tot
+
+    net_gex_now = net_gex_at(spot)
+
+    # Ricerca dello Zero-Gamma Flip Level più vicino allo spot (nel range +/- 22%)
+    s_grid = np.linspace(spot * 0.78, spot * 1.22, 89)
+    gex_grid = [net_gex_at(float(s)) for s in s_grid]
+    flip_candidates = []
+    for i in range(len(s_grid) - 1):
+        if gex_grid[i] * gex_grid[i + 1] <= 0 and (gex_grid[i] != 0 or gex_grid[i + 1] != 0):
+            s0, g0 = float(s_grid[i]), gex_grid[i]
+            s1, g1 = float(s_grid[i + 1]), gex_grid[i + 1]
+            z_lvl = s0 - g0 * (s1 - s0) / (g1 - g0) if (g1 != g0) else s0
+            flip_candidates.append(z_lvl)
+
+    zero_gamma = min(flip_candidates, key=lambda x: abs(x - spot)) if flip_candidates else None
+
+    # Strike con massima Forza Magnetica (Tot OI * Gamma * 100 azioni per 1€ di moto)
+    best_pin_strike = spot
+    best_pin_shares = 0
+    for k, c_oi, p_oi, sig in chain_iv:
+        g = bs_gamma(spot, k, T, r, sig)
+        pin_sh = int((c_oi + p_oi) * 100.0 * g)
+        if pin_sh > best_pin_shares:
+            best_pin_shares = pin_sh
+            best_pin_strike = k
+
+    regime_label = "GAMMA POSITIVO (Stabilità / Calamita)" if net_gex_now >= 0 else "GAMMA NEGATIVO (Volatilità / Accelerazione)"
+    regime_icon = "🟢" if net_gex_now >= 0 else "🔴"
+
+    return {
+        "em_1sd": em_1sd,
+        "em_2sd": em_2sd,
+        "low_1sd": spot - em_1sd,
+        "high_1sd": spot + em_1sd,
+        "low_2sd": spot - em_2sd,
+        "high_2sd": spot + em_2sd,
+        "net_gex_m": net_gex_now / 1e6,
+        "zero_gamma": zero_gamma,
+        "regime_label": regime_label,
+        "regime_icon": regime_icon,
+        "pin_strike": best_pin_strike,
+        "pin_shares_per_eur": best_pin_shares,
+    }
 
 
 def dismiss_cookies(page):
@@ -318,7 +429,6 @@ def extract_current_view(page, ticker: str, exp_label: str) -> dict:
 
         for (const r of trs) {
             const nonEmpty = r.filter(x => x !== '');
-            // Include anche 0.01 per mantenere l'allineamento 1-a-1 con le 15 righe Call/Put del primo blocco
             if (nonEmpty.length === 1 && /^\d{1,3}\.\d{2}$/.test(nonEmpty[0])) {
                 const v = parseFloat(nonEmpty[0]);
                 if (v >= 0.01 && v <= 500.0) strikes.push(v);
@@ -345,7 +455,6 @@ def extract_current_view(page, ticker: str, exp_label: str) -> dict:
     put_rows = data_rows[n:2 * n] if len(data_rows) >= 2 * n else []
 
     for i, k in enumerate(strikes):
-        # Scarta la riga tecnica 0.01 DOPO aver mantenuto l'indice i allineato con call_rows[i] e put_rows[i]
         if k < 2.0:
             continue
 
@@ -451,7 +560,6 @@ def scrape_expiration(page, ticker: str, exp_label: str):
     rows_data = {}
     rows_data.update(extract_current_view(page, ticker, exp_label))
 
-    # Risale fino al primo blocco in cima (es. 0.01 / 44.00 €)
     for _ in range(8):
         prev_min = min(rows_data.keys()) if rows_data else 999
         if not click_arrow(page, "up"):
@@ -460,7 +568,6 @@ def scrape_expiration(page, ticker: str, exp_label: str):
         if (min(rows_data.keys()) if rows_data else 999) >= prev_min:
             break
 
-    # Scende fino all'ultimo blocco in fondo (es. 74.00 €+)
     for _ in range(10):
         prev_max = max(rows_data.keys()) if rows_data else 0
         if not click_arrow(page, "down"):
@@ -472,8 +579,10 @@ def scrape_expiration(page, ticker: str, exp_label: str):
     return sorted(rows_data.values(), key=lambda x: x["strike"])
 
 
-def generate_dashboard_chart(chain: list, ticker: str, exp_date_str: str, spot: float, max_pain: float, out_path: str):
-    valid = [r for r in chain if r["ticker"] == ticker and r["expiration"] == exp_date_str]
+def generate_dashboard_chart(chain: list, ticker: str, exp_date_str: str, spot: float, max_pain: float, gex_info: dict, out_path: str):
+    valid = [r for r in chain if r["ticker"] == ticker and r["expiration"] == exp_date_str and (spot * 0.72 <= r["strike"] <= spot * 1.28)]
+    if not valid:
+        valid = [r for r in chain if r["ticker"] == ticker and r["expiration"] == exp_date_str]
     if not valid:
         return False
 
@@ -482,22 +591,41 @@ def generate_dashboard_chart(chain: list, ticker: str, exp_date_str: str, spot: 
     p_oi = [r["p_oi"] for r in valid]
 
     plt.style.use("dark_background")
-    fig, ax = plt.subplots(figsize=(13, 5.5), dpi=150)
+    fig, ax = plt.subplots(figsize=(13, 5.8), dpi=150)
     x = np.arange(len(strikes))
     width = 0.38
 
     ax.bar(x - width / 2, c_oi, width, label="Call OI (Resistenze)", color="#00d2ff", alpha=0.85)
     ax.bar(x + width / 2, p_oi, width, label="Put OI (Supporti)", color="#ff4b4b", alpha=0.85)
 
+    # Linee verticali: Spot, Zero-Gamma Flip e Bande ±1SD
+    if len(strikes) >= 2:
+        idx_spot = float(np.interp(spot, strikes, x))
+        ax.axvline(idx_spot, color="#ffd166", linestyle="--", linewidth=2.0, label=f"Spot Live ({spot:.2f}€)")
+
+        zg = gex_info.get("zero_gamma")
+        if zg and strikes[0] <= zg <= strikes[-1]:
+            idx_zg = float(np.interp(zg, strikes, x))
+            ax.axvline(idx_zg, color="#ffffff", linestyle=":", linewidth=1.8, label=f"Zero-Gamma Flip ({zg:.2f}€)")
+
+        low_1sd = gex_info.get("low_1sd")
+        high_1sd = gex_info.get("high_1sd")
+        if low_1sd and strikes[0] <= low_1sd <= strikes[-1]:
+            ax.axvline(float(np.interp(low_1sd, strikes, x)), color="#f85149", linestyle="-.", linewidth=1.3, alpha=0.8, label=f"-1σ ({low_1sd:.2f}€)")
+        if high_1sd and strikes[0] <= high_1sd <= strikes[-1]:
+            ax.axvline(float(np.interp(high_1sd, strikes, x)), color="#3fb950", linestyle="-.", linewidth=1.3, alpha=0.8, label=f"+1σ ({high_1sd:.2f}€)")
+
     ax.set_xticks(x)
-    ax.set_xticklabels([f"{s:.0f}€" if s.is_integer() else f"{s:.1f}€" for s in strikes], rotation=55, fontsize=8)
+    ax.set_xticklabels([f"{s:.0f}€" if s.is_integer() else f"{s:.1f}€" for s in strikes], rotation=50, fontsize=8.5)
     ax.set_ylabel("Open Interest (Contratti)", fontsize=10)
+
+    zg_str = f"{gex_info['zero_gamma']:.2f}€" if gex_info.get("zero_gamma") else "n/d"
     ax.set_title(
-        f"{ticker} Eurex Options ({exp_date_str}) — {len(valid)} Strike | Spot Live: {spot:.2f}€ | Max Pain: {max_pain:.2f}€",
-        fontsize=12, fontweight="bold", pad=15
+        f"{ticker} ({exp_date_str}) | Spot: {spot:.2f}€ | Max Pain: {max_pain:.2f}€ | Zero-Gamma: {zg_str} | GEX: {gex_info['net_gex_m']:+.2f}M€",
+        fontsize=11, fontweight="bold", pad=14
     )
     ax.grid(axis="y", linestyle="--", alpha=0.25)
-    ax.legend(loc="upper right", fontsize=10)
+    ax.legend(loc="upper right", fontsize=8.5)
     plt.tight_layout()
     plt.savefig(out_path)
     plt.close(fig)
@@ -510,9 +638,11 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
 
     today = datetime.utcnow()
     dte = 18
+    is_quarterly = False
     try:
         exp_dt = datetime.strptime(exp_date_str, "%d/%m/%Y")
         dte = max(1, (exp_dt - today).days)
+        is_quarterly = exp_dt.month in (3, 6, 9, 12)
     except Exception:
         pass
     T = dte / 365.0
@@ -539,18 +669,26 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
         spot = cfg["pmc"]
 
     pmc = cfg["pmc"]
+    realized = cfg.get("realized_prem", 0.0)
+    eff_pmc = pmc - (realized / max(1, cfg["shares"]))
     fv = cfg["fair_value"]
     stock_pl = (spot - pmc) * cfg["shares"]
     stock_pl_pct = ((spot - pmc) / pmc) * 100.0
 
+    default_gex = {
+        "em_1sd": 0.0, "em_2sd": 0.0, "low_1sd": spot, "high_1sd": spot,
+        "low_2sd": spot, "high_2sd": spot, "net_gex_m": 0.0, "zero_gamma": None,
+        "regime_label": "n/d", "regime_icon": "⚪", "pin_strike": spot, "pin_shares_per_eur": 0
+    }
+
     if not valid_chain:
         msg = (
             f"📊 <b>REPORT {ticker} ({cfg['name']})</b>\n"
-            f"💶 <b>Spot Xetra:</b> <code>{spot:.2f} €</code> | <b>PMC:</b> <code>{pmc:.2f} €</code> (<code>{stock_pl:+.0f}€ / {stock_pl_pct:+.1f}%</code>)\n"
+            f"💶 <b>Spot Xetra:</b> <code>{spot:.2f} €</code> | <b>PMC:</b> <code>{pmc:.2f} €</code> (Eff: <code>{eff_pmc:.2f} €</code>)\n"
             f"📈 <b>RSI(14):</b> <code>{tech['rsi']:.1f}</code> | <b>HV20:</b> <code>{tech['hv20']:.1f}%</code>\n"
             f"⚠️ Catena Eurex non rilevata su URL: <code>{cfg['url']}</code>"
         )
-        return msg, spot, spot, stock_pl, 0.0
+        return msg, spot, spot, stock_pl, 0.0, default_gex
 
     tot_c_oi = sum(r["c_oi"] for r in valid_chain)
     tot_p_oi = sum(r["p_oi"] for r in valid_chain)
@@ -558,8 +696,11 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
     tot_p_vol = sum(r["p_vol"] for r in valid_chain)
     pc_oi = (tot_p_oi / tot_c_oi) if tot_c_oi > 0 else 0.0
 
-    call_wall = max(valid_chain, key=lambda r: r["c_oi"])
-    put_wall = max(valid_chain, key=lambda r: r["p_oi"])
+    # Put Wall OTM (<= Spot * 1.02) e Call Wall OTM (>= Spot * 0.98) per evitare vecchi muri ITM
+    otm_puts = [r for r in valid_chain if r["strike"] <= spot * 1.02] or valid_chain
+    otm_calls = [r for r in valid_chain if r["strike"] >= spot * 0.98] or valid_chain
+    put_wall = max(otm_puts, key=lambda r: r["p_oi"])
+    call_wall = max(otm_calls, key=lambda r: r["c_oi"])
 
     pain_list = []
     for s_row in valid_chain:
@@ -573,8 +714,16 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
     atm_put_price = get_live_price(atm_row["p_bid"], atm_row["p_ask"], atm_row["p_last"], atm_row["p_settle"])
     iv_atm, _, _ = compute_put_greeks(spot, atm_row["strike"], T, RISK_FREE_RATE, atm_put_price)
     if iv_atm <= 0:
-        iv_atm = tech["hv20"] if tech["hv20"] > 0 else 30.0
-    exp_move = spot * (iv_atm / 100.0) * math.sqrt(T)
+        iv_atm = tech["hv20"] if tech["hv20"] > 0 else 28.0
+
+    # Calcolo GEX, Zero-Gamma Flip Level e Bande ±1σ / ±2σ
+    gex_info = compute_gex_and_bands(valid_chain, spot, dte, RISK_FREE_RATE, iv_atm)
+    zg = gex_info["zero_gamma"]
+    zg_txt = f"<code>{zg:.2f} €</code>" if zg else "<code>n/d</code>"
+
+    # Distanza Put Wall dalla banda -1σ (in € e in σ)
+    overshoot_1sd = gex_info["low_1sd"] - put_wall["strike"]
+    z_pw = (spot - put_wall["strike"]) / gex_info["em_1sd"] if gex_info["em_1sd"] > 0 else 0.0
 
     hv20 = tech["hv20"]
     vol_edge_str = f"IV <code>{iv_atm:.1f}%</code> vs HV20 <code>{hv20:.1f}%</code>"
@@ -585,8 +734,19 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
 
     msg = f"📊 <b>QUANT REPORT EUREX — {ticker} ({cfg['name']})</b>\n"
     msg += f"📅 <b>Scadenza:</b> <code>{exp_date_str}</code> ({dte} gg) | <b>Strike Lette:</b> <code>{len(valid_chain)}</code>\n"
-    msg += f"💶 <b>Spot Live:</b> <code>{spot:.2f} €</code> | <b>PMC:</b> <code>{pmc:.2f} €</code> (<code>{stock_pl:+.0f}€ / {stock_pl_pct:+.1f}%</code>) | <b>FV:</b> <code>{fv:.0f} €</code>\n"
-    msg += f"📈 <b>RSI(14):</b> <code>{tech['rsi']:.1f}</code> | <b>SMA50:</b> <code>{tech['sma50']:.2f}€</code> | {vol_edge_str}\n\n"
+    msg += f"💶 <b>Spot Live:</b> <code>{spot:.2f} €</code> | <b>PMC:</b> <code>{pmc:.2f} €</code> (Eff: <code>{eff_pmc:.2f} €</code> | <code>{stock_pl:+.0f}€ / {stock_pl_pct:+.1f}%</code>) | <b>FV:</b> <code>{fv:.0f} €</code>\n"
+    msg += f"📈 <b>RSI(14):</b> <code>{tech['rsi']:.1f}</code> | <b>ATR14:</b> <code>{tech['atr14']:.2f}€</code> | {vol_edge_str}\n\n"
+
+    # Alert automatico su Regime Gamma Negativo o Pin Risk Trimestrale
+    if gex_info["net_gex_m"] < 0 and (tot_c_oi + tot_p_oi) >= 15000:
+        alerts_out.append(
+            f"🔴 <b>{ticker}</b>: Regime <b>GAMMA NEGATIVO</b> ({gex_info['net_gex_m']:+.2f}M€, Zero-Gamma {zg:.2f}€) -> Attenzione ad accelerazioni ribassiste fino a -1σ ({gex_info['low_1sd']:.2f}€)."
+            if zg else f"🔴 <b>{ticker}</b>: Regime <b>GAMMA NEGATIVO</b> ({gex_info['net_gex_m']:+.2f}M€) -> Possibile espansione volatilità."
+        )
+    if is_quarterly and dte <= 15 and gex_info["pin_shares_per_eur"] >= 50000:
+        alerts_out.append(
+            f"🧲 <b>{ticker}</b>: Finestra <b>Gamma Pinning</b> ({dte} gg a trimestrale) -> Calamita principale a <code>{gex_info['pin_strike']:.1f}€</code> ({gex_info['pin_shares_per_eur']:,} az./€)."
+        )
 
     # Sezione 1: Monitoraggio Posizioni Opzioni Aperte + Calcolatore Automatico di Roll
     open_opts = cfg.get("open_options", [])
@@ -614,6 +774,8 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
                     alerts_out.append(f"🟢 <b>{ticker}</b>: {lbl} {pos['strike']:.1f}€ a +{pnl_pct:.0f}% (+{pnl_eur:.0f}€) -> Pronta per Take Profit!")
                 elif pos["type"] == "P" and spot < pos["strike"] * 1.01:
                     alerts_out.append(f"🟡 <b>{ticker}</b>: {lbl} {pos['strike']:.1f}€ vicina a ITM (Spot {spot:.2f}€) -> Valuta Roll su {next_exp_str}.")
+                elif pos["type"] == "C" and spot > pos["strike"] * 0.99:
+                    alerts_out.append(f"🟡 <b>{ticker}</b>: {lbl} {pos['strike']:.1f}€ vicina/ITM (Spot {spot:.2f}€) -> Valuta assegnazione o Roll Up &amp; Out su {next_exp_str}.")
             else:
                 pnl_eur = (curr_val - pos["entry"]) * 100.0
                 pnl_pct = ((curr_val - pos["entry"]) / pos["entry"]) * 100.0
@@ -628,37 +790,45 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
                 f"P&amp;L: {icon} <b>{pnl_eur:+.1f}€</b> (<code>{pnl_pct:+.1f}%</code>){tp_str}\n"
             )
 
-            # Simulatore di Roll automatico per le Put Short sulla scadenza successiva
-            if pos["side"] == "SHORT" and pos["type"] == "P" and next_chain:
-                for target_k in [pos["strike"], pos["strike"] - 1.0]:
-                    n_row = next((x for x in next_chain if abs(x["strike"] - target_k) < 0.01), None)
-                    if n_row:
-                        next_mid = get_live_price(n_row["p_bid"], n_row["p_ask"], n_row["p_last"], n_row["p_settle"])
-                        net_cred = next_mid - curr_val
-                        if net_cred > 0:
-                            msg += f"  🔄 <i>Roll a {next_exp_str[:5]} Put {target_k:.0f}€: Credito Mid <b>+{net_cred:.2f}€</b> (+{net_cred*100:.0f}€)</i>\n"
+            # Simulatore di Roll automatico (sia per Put Short sia per Call Short)
+            if pos["side"] == "SHORT" and next_chain:
+                if pos["type"] == "P":
+                    for target_k in [pos["strike"], pos["strike"] - 1.0]:
+                        n_row = next((x for x in next_chain if abs(x["strike"] - target_k) < 0.01), None)
+                        if n_row:
+                            next_mid = get_live_price(n_row["p_bid"], n_row["p_ask"], n_row["p_last"], n_row["p_settle"])
+                            net_cred = next_mid - curr_val
+                            msg += f"  🔄 <i>Roll a {next_exp_str[:5]} Put {target_k:.0f}€: Net Mid <b>{net_cred:+.2f}€</b> ({net_cred*100:+.0f}€)</i>\n"
+                else:
+                    for target_k in [pos["strike"], pos["strike"] + 1.0, pos["strike"] + 2.0]:
+                        n_row = next((x for x in next_chain if abs(x["strike"] - target_k) < 0.01), None)
+                        if n_row:
+                            next_mid = get_live_price(n_row["c_bid"], n_row["c_ask"], n_row["c_last"], n_row["c_settle"])
+                            net_cred = next_mid - curr_val
+                            msg += f"  🔄 <i>Roll a {next_exp_str[:5]} Call {target_k:.0f}€: Net Mid <b>{net_cred:+.2f}€</b> ({net_cred*100:+.0f}€)</i>\n"
         msg += "\n"
 
     if not any(o["side"] == "SHORT" for o in open_opts):
         alerts_out.append(f"🔵 <b>{ticker}</b>: Nessuna opzione Short attiva (RSI {tech['rsi']:.0f}) -> Valuta ingresso Ruota.")
 
-    # Sezione 2: Muri Istituzionali & Flussi Odierni
+    # Sezione 2: Muri Istituzionali, Regime GEX, Zero-Gamma & Bande 1σ / 2σ
     top_put_vol = max(valid_chain, key=lambda r: r["p_vol"])
-    msg += "🧱 <b>ARCHITETTURA ISTITUZIONALE</b>\n"
-    msg += f"• <b>Max Pain:</b> <code>{max_pain_strike:.2f} €</code>\n"
-    msg += f"• <b>Put Wall:</b> <code>{put_wall['strike']:.2f} €</code> ({put_wall['p_oi']:,} OI)\n"
-    msg += f"• <b>Call Wall:</b> <code>{call_wall['strike']:.2f} €</code> ({call_wall['c_oi']:,} OI)\n"
-    msg += f"• <b>OI Totale ({len(valid_chain)} strike):</b> C <code>{tot_c_oi:,}</code> | P <code>{tot_p_oi:,}</code> (P/C: <code>{pc_oi:.2f}</code>)\n"
-    msg += f"• <b>Volumi Oggi:</b> C <code>{tot_c_vol:,}</code> | P <code>{tot_p_vol:,}</code> (Top Put Vol: <code>{top_put_vol['strike']:.1f}€</code> con {top_put_vol['p_vol']:,})\n"
-    msg += f"• <b>Expected Move (1 SD):</b> <code>±{exp_move:.2f} €</code> (<code>{spot - exp_move:.2f}€</code> ↔️ <code>{spot + exp_move:.2f}€</code>)\n\n"
+    msg += "🧱 <b>ARCHITETTURA ISTITUZIONALE &amp; REGIME GAMMA</b>\n"
+    msg += f"• <b>Regime GEX:</b> {gex_info['regime_icon']} <b>{gex_info['regime_label']}</b> (<code>{gex_info['net_gex_m']:+.2f} M€</code>/1%)\n"
+    msg += f"• <b>Zero-Gamma Flip Level:</b> {zg_txt} | <b>Max Pain:</b> <code>{max_pain_strike:.2f} €</code>\n"
+    msg += f"• <b>Put Wall OTM:</b> <code>{put_wall['strike']:.2f} €</code> ({put_wall['p_oi']:,} OI | dist. <code>{z_pw:.2f}σ</code>) | <b>Call Wall:</b> <code>{call_wall['strike']:.2f} €</code> ({call_wall['c_oi']:,} OI)\n"
+    msg += f"• <b>Banda ±1σ (68%):</b> <code>{gex_info['low_1sd']:.2f} €</code> ↔️ <code>{gex_info['high_1sd']:.2f} €</code> (±<code>{gex_info['em_1sd']:.2f}€</code> | vs PW: <code>{overshoot_1sd:+.2f}€</code>)\n"
+    msg += f"• <b>Banda ±2σ (95%):</b> <code>{gex_info['low_2sd']:.2f} €</code> ↔️ <code>{gex_info['high_2sd']:.2f} €</code> (±<code>{gex_info['em_2sd']:.2f}€</code>)\n"
+    msg += f"• <b>Forza Magnetica Top:</b> <code>{gex_info['pin_strike']:.1f} €</code> ({gex_info['pin_shares_per_eur']:,} az./€) | <b>OI Tot:</b> C <code>{tot_c_oi:,}</code> / P <code>{tot_p_oi:,}</code> (P/C <code>{pc_oi:.2f}</code>)\n"
+    msg += f"• <b>Volumi Oggi:</b> C <code>{tot_c_vol:,}</code> | P <code>{tot_p_vol:,}</code> (Top Put Vol: <code>{top_put_vol['strike']:.1f}€</code> con {top_put_vol['p_vol']:,})\n\n"
 
     # Sezione 3: Scanner Cash-Secured Put
     msg += "🎯 <b>LATO PUT (Vendita Put / Mediazione PMC)</b>\n"
-    for r in valid_chain:
-        k = r["strike"]
+    for r_row in valid_chain:
+        k = r_row["strike"]
         if not ((spot * 0.88) <= k <= (spot * 1.01)):
             continue
-        prem = get_live_price(r["p_bid"], r["p_ask"], r["p_last"], r["p_settle"])
+        prem = get_live_price(r_row["p_bid"], r_row["p_ask"], r_row["p_last"], r_row["p_settle"])
         if prem <= 0.10:
             continue
         iv, delta, prob_prof = compute_put_greeks(spot, k, T, RISK_FREE_RATE, prem)
@@ -667,7 +837,7 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
         new_pmc = (pmc + be) / 2.0
         tag = "⭐" if -0.32 <= delta <= -0.20 else "🔹"
         msg += (
-            f"{tag} <b>Put {k:.1f}€</b> | Mid: <code>{prem:.2f}€</code> (B/A: {r['p_bid']:.2f}/{r['p_ask']:.2f})\n"
+            f"{tag} <b>Put {k:.1f}€</b> | Mid: <code>{prem:.2f}€</code> (B/A: {r_row['p_bid']:.2f}/{r_row['p_ask']:.2f})\n"
             f"   Δ: <code>{delta:.2f}</code> | Prob: <code>{prob_prof:.0f}%</code> | BE: <code>{be:.2f}€</code> | "
             f"Ann: <b>{ann_roc:.1f}%</b> | PMC 200az: <code>{new_pmc:.2f}€</code>\n"
         )
@@ -675,11 +845,11 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
     # Sezione 4: Scanner Covered Call
     msg += "\n🛡️ <b>LATO CALL (Vendita Covered Call >= 0.20€)</b>\n"
     found_call = False
-    for r in valid_chain:
-        k = r["strike"]
+    for r_row in valid_chain:
+        k = r_row["strike"]
         if not ((spot * 1.01) <= k <= (spot * 1.16)):
             continue
-        prem = get_live_price(r["c_bid"], r["c_ask"], r["c_last"], r["c_settle"])
+        prem = get_live_price(r_row["c_bid"], r_row["c_ask"], r_row["c_last"], r_row["c_settle"])
         if prem < 0.20:
             continue
         found_call = True
@@ -687,47 +857,51 @@ def enrich_and_build_report(ticker: str, cfg: dict, exp_date_str: str, next_exp_
         ann_roc_c = ((prem / spot) * 100.0) * (365.0 / dte)
         tag_c = "⭐" if (0.18 <= delta_c <= 0.35 and k >= pmc * 0.95) else "🔸"
         msg += (
-            f"{tag_c} <b>Call {k:.1f}€</b> | Mid: <code>{prem:.2f}€</code> (B/A: {r['c_bid']:.2f}/{r['c_ask']:.2f})\n"
+            f"{tag_c} <b>Call {k:.1f}€</b> | Mid: <code>{prem:.2f}€</code> (B/A: {r_row['c_bid']:.2f}/{r_row['c_ask']:.2f})\n"
             f"   Δ: <code>+{delta_c:.2f}</code> | Prob OTM: <code>{prob_c:.0f}%</code> | "
-            f"Yield Annuo: <b>{ann_roc_c:.1f}%</b> | OI: <code>{r['c_oi']:,}</code>\n"
+            f"Yield Annuo: <b>{ann_roc_c:.1f}%</b> | OI: <code>{r_row['c_oi']:,}</code>\n"
         )
     if not found_call:
         msg += "<i>Nessuna Call OTM con premio >= 0.20€ su questa scadenza.</i>\n"
 
-    return msg, spot, max_pain_strike, stock_pl, ticker_opt_pl
+    return msg, spot, max_pain_strike, stock_pl, ticker_opt_pl, gex_info
 
 
 def prepare_enriched_rows(all_chains: list, spots_by_ticker: dict, prev_oi_map: dict) -> list:
     today = datetime.utcnow()
     enriched = []
-    for r in all_chains:
-        tkr = r["ticker"]
+    for r_row in all_chains:
+        tkr = r_row["ticker"]
         spot = spots_by_ticker.get(tkr, 50.0)
         pmc = WATCHLIST.get(tkr, {}).get("pmc", spot)
         dte = 18
         try:
-            exp_dt = datetime.strptime(r["expiration"], "%d/%m/%Y")
+            exp_dt = datetime.strptime(r_row["expiration"], "%d/%m/%Y")
             dte = max(1, (exp_dt - today).days)
         except Exception:
             pass
         T = dte / 365.0
 
-        p_mid = get_live_price(r["p_bid"], r["p_ask"], r["p_last"], r["p_settle"])
-        p_iv, p_delta, p_prob = compute_put_greeks(spot, r["strike"], T, RISK_FREE_RATE, p_mid)
-        p_be = (r["strike"] - p_mid) if p_mid > 0 else r["strike"]
+        p_mid = get_live_price(r_row["p_bid"], r_row["p_ask"], r_row["p_last"], r_row["p_settle"])
+        p_iv, p_delta, p_prob = compute_put_greeks(spot, r_row["strike"], T, RISK_FREE_RATE, p_mid)
+        p_be = (r_row["strike"] - p_mid) if p_mid > 0 else r_row["strike"]
         p_roc = (((p_mid / p_be) * 100.0) * (365.0 / dte)) if (p_mid > 0 and p_be > 0) else 0.0
         new_pmc_200 = (pmc + p_be) / 2.0
-        p_spread_pct = (((r["p_ask"] - r["p_bid"]) / p_mid) * 100.0) if (r["p_bid"] > 0 and r["p_ask"] > 0 and p_mid > 0) else 0.0
+        p_spread_pct = (((r_row["p_ask"] - r_row["p_bid"]) / p_mid) * 100.0) if (r_row["p_bid"] > 0 and r_row["p_ask"] > 0 and p_mid > 0) else 0.0
 
-        c_mid = get_live_price(r["c_bid"], r["c_ask"], r["c_last"], r["c_settle"])
-        c_iv, c_delta, c_prob = compute_call_greeks(spot, r["strike"], T, RISK_FREE_RATE, c_mid)
+        c_mid = get_live_price(r_row["c_bid"], r_row["c_ask"], r_row["c_last"], r_row["c_settle"])
+        c_iv, c_delta, c_prob = compute_call_greeks(spot, r_row["strike"], T, RISK_FREE_RATE, c_mid)
         c_roc = (((c_mid / spot) * 100.0) * (365.0 / dte)) if (c_mid > 0 and spot > 0) else 0.0
 
-        old_c_oi, old_p_oi = prev_oi_map.get((tkr, r["expiration"], float(r["strike"])), (r["c_oi"], r["p_oi"]))
-        delta_c_oi = r["c_oi"] - old_c_oi
-        delta_p_oi = r["p_oi"] - old_p_oi
+        sig_k = (p_iv / 100.0) if p_iv > 5.0 else ((c_iv / 100.0) if c_iv > 5.0 else 0.28)
+        gamma_k = bs_gamma(spot, r_row["strike"], T, RISK_FREE_RATE, sig_k)
+        net_gex_strike_m = ((r_row["c_oi"] - r_row["p_oi"]) * gamma_k * 100.0 * (spot ** 2) * 0.01) / 1e6
 
-        row_out = dict(r)
+        old_c_oi, old_p_oi = prev_oi_map.get((tkr, r_row["expiration"], float(r_row["strike"])), (r_row["c_oi"], r_row["p_oi"]))
+        delta_c_oi = r_row["c_oi"] - old_c_oi
+        delta_p_oi = r_row["p_oi"] - old_p_oi
+
+        row_out = dict(r_row)
         row_out.update({
             "dte": dte,
             "spot_implied": round(spot, 2),
@@ -736,220 +910,7 @@ def prepare_enriched_rows(all_chains: list, spots_by_ticker: dict, prev_oi_map: 
             "p_spread_pct": round(p_spread_pct, 1),
             "delta_c_oi": int(delta_c_oi),
             "delta_p_oi": int(delta_p_oi),
+            "gamma": round(gamma_k, 4),
+            "net_gex_m": round(net_gex_strike_m, 3),
             "put_iv_pct": round(p_iv, 2),
-            "put_delta": round(p_delta, 3),
-            "put_prob_profit_pct": round(p_prob, 1),
-            "put_breakeven": round(p_be, 2),
-            "put_roc_ann_pct": round(p_roc, 2),
-            "new_pmc_200": round(new_pmc_200, 2),
-            "call_iv_pct": round(c_iv, 2),
-            "call_delta": round(c_delta, 3),
-            "call_prob_otm_pct": round(c_prob, 1),
-            "call_roc_ann_pct": round(c_roc, 2),
-        })
-        enriched.append(row_out)
-    return enriched
-
-
-def generate_excel_workbook(enriched_rows: list, spots_by_ticker: dict, tech_by_ticker: dict, excel_path: str):
-    wb = openpyxl.Workbook()
-    header_fill = PatternFill(start_color="1F2937", end_color="1F2937", fill_type="solid")
-    header_font = Font(color="FFFFFF", bold=True)
-    green_fill = PatternFill(start_color="D1FAE5", end_color="D1FAE5", fill_type="solid")
-    red_fill = PatternFill(start_color="FEE2E2", end_color="FEE2E2", fill_type="solid")
-
-    # 1. Scheda Portafoglio & Posizioni
-    ws1 = wb.active
-    ws1.title = "1_Portafoglio_Live"
-    ws1.append(["PORTAFOGLIO AZIONI XETRA (5 LOTTI DA 100 AZIONI)"])
-    ws1.append(["Ticker", "Nome", "Azioni", "Spot Live €", "Tuo PMC €", "Fair Value €", "P/L Azioni €", "P/L %", "RSI(14)", "HV20 %"])
-    for cell in ws1[2]:
-        cell.fill = header_fill
-        cell.font = header_font
-
-    for tkr, cfg in WATCHLIST.items():
-        spot = spots_by_ticker.get(tkr, cfg["pmc"])
-        tech = tech_by_ticker.get(tkr, {"rsi": 50.0, "hv20": 0.0})
-        pl_eur = (spot - cfg["pmc"]) * cfg["shares"]
-        pl_pct = ((spot - cfg["pmc"]) / cfg["pmc"]) * 100.0
-        ws1.append([tkr, cfg["name"], cfg["shares"], round(spot, 2), cfg["pmc"], cfg["fair_value"], round(pl_eur, 2), round(pl_pct, 2), round(tech["rsi"], 1), round(tech["hv20"], 1)])
-
-    ws1.append([])
-    ws1.append(["POSIZIONI OPZIONI EUREX APERTE (VALUTAZIONE MID LIVE)"])
-    hdr_row = ws1.max_row + 1
-    ws1.append(["Ticker", "Tipo", "Lato", "Strike €", "Scadenza", "PMC Opzione €", "Mid Live €", "Bid €", "Ask €", "P/L €", "P/L %", "Target 50% €"])
-    for cell in ws1[hdr_row]:
-        cell.fill = header_fill
-        cell.font = header_font
-
-    for tkr, cfg in WATCHLIST.items():
-        for pos in cfg.get("open_options", []):
-            match = next((r for r in enriched_rows if r["ticker"] == tkr and r["expiration"] == pos["exp"] and abs(r["strike"] - pos["strike"]) < 0.01), None)
-            curr_val = pos["entry"]
-            bid_v, ask_v = 0.0, 0.0
-            if match:
-                if pos["type"] == "P":
-                    bid_v, ask_v, curr_val = match["p_bid"], match["p_ask"], match["p_mid"] or pos["entry"]
-                else:
-                    bid_v, ask_v, curr_val = match["c_bid"], match["c_ask"], match["c_mid"] or pos["entry"]
-            pnl_eur = (pos["entry"] - curr_val) * 100.0 if pos["side"] == "SHORT" else (curr_val - pos["entry"]) * 100.0
-            pnl_pct = (pnl_eur / (pos["entry"] * 100.0)) * 100.0 if pos["entry"] > 0 else 0.0
-            tp50 = round(pos["entry"] * 0.50, 2) if pos["side"] == "SHORT" else "-"
-            ws1.append([tkr, "PUT" if pos["type"] == "P" else "CALL", pos["side"], pos["strike"], pos["exp"], pos["entry"], round(curr_val, 3), bid_v, ask_v, round(pnl_eur, 2), round(pnl_pct, 1), tp50])
-            ws1.cell(row=ws1.max_row, column=10).fill = green_fill if pnl_eur >= 0 else red_fill
-
-    # 2. Scheda Scanner Put
-    ws2 = wb.create_sheet("2_Scanner_Put")
-    ws2.append(["Ticker", "Scadenza", "DTE", "Spot Live €", "Strike Put €", "Mid Live €", "Bid €", "Ask €", "Spread %", "Delta", "Prob. Profit %", "Break-Even €", "ROC Annuo %", "Nuovo PMC (200 az) €", "Put OI", "Delta OI", "Put Vol Oggi"])
-    for cell in ws2[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-
-    put_cands = [r for r in enriched_rows if -0.45 <= r["put_delta"] <= -0.10 and r["p_mid"] >= 0.10]
-    put_cands.sort(key=lambda x: x["put_roc_ann_pct"], reverse=True)
-    for r in put_cands:
-        ws2.append([r["ticker"], r["expiration"], r["dte"], r["spot_implied"], r["strike"], r["p_mid"], r["p_bid"], r["p_ask"], r["p_spread_pct"], r["put_delta"], r["put_prob_profit_pct"], r["put_breakeven"], r["put_roc_ann_pct"], r["new_pmc_200"], r["p_oi"], r["delta_p_oi"], r["p_vol"]])
-        if -0.32 <= r["put_delta"] <= -0.20:
-            ws2.cell(row=ws2.max_row, column=13).fill = green_fill
-
-    # 3. Scheda Scanner Covered Call
-    ws3 = wb.create_sheet("3_Scanner_Call")
-    ws3.append(["Ticker", "Scadenza", "DTE", "Spot Live €", "Tuo PMC €", "Strike Call €", "Mid Live €", "Bid €", "Ask €", "Delta", "Prob. OTM %", "Yield Annuo %", "Call OI", "Delta OI", "Call Vol Oggi"])
-    for cell in ws3[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-
-    call_cands = [r for r in enriched_rows if 0.10 <= r["call_delta"] <= 0.45 and r["c_mid"] >= 0.20 and r["strike"] > r["spot_implied"]]
-    call_cands.sort(key=lambda x: x["call_roc_ann_pct"], reverse=True)
-    for r in call_cands:
-        pmc_t = WATCHLIST.get(r["ticker"], {}).get("pmc", 0.0)
-        ws3.append([r["ticker"], r["expiration"], r["dte"], r["spot_implied"], pmc_t, r["strike"], r["c_mid"], r["c_bid"], r["c_ask"], r["call_delta"], r["call_prob_otm_pct"], r["call_roc_ann_pct"], r["c_oi"], r["delta_c_oi"], r["c_vol"]])
-
-    # 4. Scheda Catena Completa
-    ws4 = wb.create_sheet("4_Catena_Completa")
-    if enriched_rows:
-        keys = list(enriched_rows[0].keys())
-        ws4.append(keys)
-        for cell in ws4[1]:
-            cell.fill = header_fill
-            cell.font = header_font
-        for r in enriched_rows:
-            ws4.append([r[k] for k in keys])
-
-    for ws in [ws1, ws2, ws3, ws4]:
-        for col in ws.columns:
-            max_len = max(len(str(cell.value or "")) for cell in col)
-            ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(max_len + 3, 11), 30)
-
-    wb.save(excel_path)
-
-
-def main():
-    tickers_list = ", ".join(WATCHLIST.keys())
-    send_telegram_message(f"⏳ <b>Centro di Controllo Wheel Strategy (40+ Strike & Roll Calc)</b>\nAvvio scansione per: <code>{tickers_list}</code>...")
-
-    csv_path = "eurex_wheel_chains.csv"
-    excel_path = "Wheel_Control_Center.xlsx"
-    json_path = "wheel_data.json"
-
-    prev_oi_map = load_previous_oi_map(csv_path)
-
-    all_chains = []
-    spots_by_ticker = {}
-    tech_by_ticker = {}
-    alerts = []
-    total_stock_pl = 0.0
-    total_opt_pl = 0.0
-    total_short_put_margin = 0.0
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            viewport={"width": 1600, "height": 1500},
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-        )
-        page = context.new_page()
-
-        for ticker, cfg in WATCHLIST.items():
-            for o in cfg.get("open_options", []):
-                if o["type"] == "P" and o["side"] == "SHORT":
-                    total_short_put_margin += o["strike"] * 100.0
-
-            tech = fetch_yf_technicals(cfg.get("yf_ticker", ""))
-            tech_by_ticker[ticker] = tech
-
-            try:
-                ok = open_eurex_option_page(page, ticker, cfg)
-                exp_dates = []
-                if ok:
-                    for b_text in page.locator("button").all_inner_texts():
-                        m = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", b_text)
-                        if m and m.group(1) not in exp_dates:
-                            exp_dates.append(m.group(1))
-
-                front_exp = exp_dates[0] if exp_dates else "20/11/2026"
-                next_exp = exp_dates[1] if len(exp_dates) > 1 else "18/12/2026"
-
-                if ok:
-                    for idx, exp_label in enumerate(exp_dates[:2]):
-                        if idx > 0:
-                            try:
-                                page.locator(f"button:has-text('{exp_label}')").first.click(timeout=3000)
-                                page.wait_for_timeout(2200)
-                            except Exception:
-                                continue
-                        chain_part = scrape_expiration(page, ticker, exp_label)
-                        all_chains.extend(chain_part)
-
-                report_msg, spot, max_pain, s_pl, o_pl = enrich_and_build_report(
-                    ticker, cfg, front_exp, next_exp, all_chains, tech, alerts
-                )
-                spots_by_ticker[ticker] = spot
-                total_stock_pl += s_pl
-                total_opt_pl += o_pl
-
-                chart_path = f"dashboard_{ticker}.png"
-                if generate_dashboard_chart(all_chains, ticker, front_exp, spot, max_pain, chart_path):
-                    send_telegram_photo(chart_path, f"📊 MAPPA OPEN INTEREST — {ticker} ({front_exp})")
-
-                send_telegram_message(report_msg)
-
-            except Exception as e:
-                send_telegram_message(f"⚠️ Errore su {ticker}: {str(e)[:200]}")
-
-        browser.close()
-
-    summary_msg = "🏛️ <b>RIEPILOGO ESECUTIVO PORTAFOGLIO (WHEEL CONTROL CENTER)</b>\n\n"
-    summary_msg += f"• <b>P&amp;L Irrealizzato Azioni (5 Lotti):</b> <code>{total_stock_pl:+.2f} €</code>\n"
-    summary_msg += f"• <b>P&amp;L Aperto Opzioni Eurex (Mid Live):</b> <code>{total_opt_pl:+.2f} €</code>\n"
-    summary_msg += f"• <b>Margine Cash-Secured Put Impegnato:</b> <code>{total_short_put_margin:,.0f} €</code>\n\n"
-    summary_msg += "🚦 <b>SEMAFORO OPERATIVO DI OGGI:</b>\n"
-    summary_msg += "\n".join(alerts) if alerts else "• Tutte le posizioni procedono regolarmente (Theta decay attivo)."
-    send_telegram_message(summary_msg)
-
-    if all_chains:
-        enriched_rows = prepare_enriched_rows(all_chains, spots_by_ticker, prev_oi_map)
-        pd.DataFrame(enriched_rows).to_csv(csv_path, index=False)
-
-        web_payload = {
-            "updated_at": datetime.utcnow().strftime("%d/%m/%Y %H:%M UTC"),
-            "portfolio": WATCHLIST,
-            "spots": spots_by_ticker,
-            "technicals": tech_by_ticker,
-            "chains": enriched_rows
-        }
-        with open(json_path, "w", encoding="utf-8") as jf:
-            json.dump(web_payload, jf, indent=2)
-
-        generate_excel_workbook(enriched_rows, spots_by_ticker, tech_by_ticker, excel_path)
-        send_telegram_document(excel_path, "📊 Wheel_Control_Center.xlsx (4 Schede: Portafoglio, Scanner Put, Scanner Call, Catene)")
-        send_telegram_document(csv_path, f"📂 eurex_wheel_chains.csv ({len(enriched_rows)} strike totali)")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception:
-        err_clean = traceback.format_exc()[-1200:].replace("<", "(").replace(">", ")").replace("&", "e")
-        send_telegram_message(f"❌ ERRORE CRITICO SCRIPT:\n{err_clean}")
-        sys.exit(1)
+            "put
